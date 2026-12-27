@@ -12,10 +12,15 @@
     <header class="top">
       <div>
         <div class="title">TRADE-BOT · Radar</div>
-        <div class="sub">SMC + Кластеры + Деривативы + Регионы</div>
+        <div class="sub">20 слоёв · SMC · Кластеры · Деривативы</div>
       </div>
-      <div class="pill" id="refreshBtn">Обновить</div>
+      <div style="display:flex;gap:8px;">
+        <div class="pill" id="scanBtn">Сканировать рынок</div>
+        <div class="pill" id="refreshBtn">Обновить</div>
+      </div>
     </header>
+
+    <section class="panel" id="scanResultBox" style="display:none;"></section>
 
     <section class="kpis">
       <div class="kpi"><div class="label">Отправлено</div><div class="val" id="kSent">0</div></div>
