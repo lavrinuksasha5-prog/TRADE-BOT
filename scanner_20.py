@@ -16,7 +16,7 @@ def _human_explanation(symbol: str, side: str, eval_res: dict, deriv: dict) -> s
     return (
         f"По {symbol} ({side}) собралось {eval_res['layers_passed']}/20 слоёв "
         f"({eval_res['confidence']}%): {base}. "
-        f"Фандинг {deriv['funding_rate']*100:.3f}%, спред {deriv['spread_bps']} bps, "
+        f"Фандинг {deriv['funding_rate'] * 100:.3f}%, спред {deriv['spread_bps']} bps, "
         f"чистый R:R до TP2 1:{eval_res['rr_net']}."
     )
 
@@ -28,6 +28,7 @@ async def scan_best_setup(
     risk: RiskEngine,
     prev_oi: Dict[str, float],
     cooldown_seconds: int = 7200,
+    ignore_cooldown: bool = False,
 ) -> Optional[Dict]:
     session_name, session_mult = risk.session_info()
     macro_veto = risk.check_macro_veto()
@@ -54,7 +55,7 @@ async def scan_best_setup(
 
             side = setup["side"]
             cd_key = f"{symbol}:{side}:{setup['tf_base']}"
-            in_cd = journal.in_cooldown(cd_key)
+            in_cd = False if ignore_cooldown else journal.in_cooldown(cd_key)
             reg_mod = risk.regional_modifier(symbol, side)
 
             avg_vol = sum(x["volume"] for x in c15[-25:-1]) / 24.0
@@ -62,23 +63,40 @@ async def scan_best_setup(
             poi_valid = setup["entry_high"] > setup["entry_low"] > 0
 
             snap = MarketSnapshot(
-                symbol=symbol, side=side, tf_base=setup["tf_base"],
-                price=setup["price"], entry_low=setup["entry_low"], entry_high=setup["entry_high"],
-                sl=setup["sl"], tps=setup["tps"], htf_aligned=setup["htf_aligned"],
-                smc_quality=setup["smc_quality"], liquidity_sweep=setup["liquidity_sweep"],
-                choppiness=setup["choppiness"], spread_bps=deriv["spread_bps"],
-                book_imbalance=deriv["book_imbalance"], delta_confirm=setup["delta_confirm"],
-                absorption=setup["absorption"], funding_rate=deriv["funding_rate"],
-                funding_mins_left=deriv["funding_mins_left"], oi_delta_pct=oi_delta_pct,
-                ls_ratio=deriv["ls_ratio"], btc_aligned=(side == btc_trend),
+                symbol=symbol,
+                side=side,
+                tf_base=setup["tf_base"],
+                price=setup["price"],
+                entry_low=setup["entry_low"],
+                entry_high=setup["entry_high"],
+                sl=setup["sl"],
+                tps=setup["tps"],
+                htf_aligned=setup["htf_aligned"],
+                smc_quality=setup["smc_quality"],
+                liquidity_sweep=setup["liquidity_sweep"],
+                choppiness=setup["choppiness"],
+                spread_bps=deriv["spread_bps"],
+                book_imbalance=deriv["book_imbalance"],
+                delta_confirm=setup["delta_confirm"],
+                absorption=setup["absorption"],
+                funding_rate=deriv["funding_rate"],
+                funding_mins_left=deriv["funding_mins_left"],
+                oi_delta_pct=oi_delta_pct,
+                ls_ratio=deriv["ls_ratio"],
+                btc_aligned=(side == btc_trend),
             )
 
             ev = run_20_layers(
                 snap, macro_veto, panic_veto, reg_mod, session_mult, in_cd, volume_spike, poi_valid
             )
             journal.log_event(
-                symbol, side, "SENT" if ev["ok"] else "REJECTED",
-                ev["confidence"], ev["veto_code"], ev["entry_type"], ev["rr_net"],
+                symbol,
+                side,
+                "SENT" if ev["ok"] else "REJECTED",
+                ev["confidence"],
+                ev["veto_code"],
+                ev["entry_type"],
+                ev["rr_net"],
             )
             if ev["ok"]:
                 candidates.append((ev["confidence"], symbol, side, setup, deriv, ev, cd_key, session_name))
@@ -94,13 +112,33 @@ async def scan_best_setup(
 
     explanation = _human_explanation(symbol, side, ev, deriv)
     png = render_signal_chart(
-        symbol=symbol, side=side, entry_price=setup["price"],
-        entry_low=setup["entry_low"], entry_high=setup["entry_high"],
-        tps=setup["tps"], sl=setup["sl"], confidence=conf, entry_type=ev["entry_type"],
+        symbol=symbol,
+        side=side,
+        entry_price=setup["price"],
+        entry_low=setup["entry_low"],
+        entry_high=setup["entry_high"],
+        tps=setup["tps"],
+        sl=setup["sl"],
+        confidence=conf,
+        entry_type=ev["entry_type"],
     )
     return {
-        "symbol": symbol, "side": side, "confidence": conf,
-        "setup": setup, "ev": ev, "explanation": explanation, "png": png, "session": session_name,
+        "symbol": symbol,
+        "side": side,
+        "confidence": conf,
+        "setup": setup,
+        "ev": {
+            "ok": ev["ok"],
+            "veto_code": ev["veto_code"],
+            "confidence": ev["confidence"],
+            "layers_passed": ev["layers_passed"],
+            "layers_total": ev["layers_total"],
+            "entry_type": ev["entry_type"],
+            "rr_net": ev["rr_net"],
+        },
+        "explanation": explanation,
+        "png": png,
+        "session": session_name,
     }
 
 
