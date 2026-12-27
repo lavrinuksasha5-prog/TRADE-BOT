@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TRADE-BOT Radar</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <main class="app">
+    <header class="top">
+      <div>
+        <div class="title">TRADE-BOT · Radar</div>
+        <div class="sub">SMC + Кластеры + Деривативы + Регионы</div>
+      </div>
+      <div class="pill" id="refreshBtn">Обновить</div>
+    </header>
+
+    <section class="kpis">
+      <div class="kpi"><div class="label">Отправлено</div><div class="val" id="kSent">0</div></div>
+      <div class="kpi"><div class="label">Отсеяно вето</div><div class="val" id="kRej">0</div></div>
+      <div class="kpi"><div class="label">Ср. уверенность</div><div class="val" id="kConf">0%</div></div>
+      <div class="kpi"><div class="label">Ср. R:R (TP2)</div><div class="val" id="kRr">1:0</div></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><span class="panel-title">Причины отсева</span></div>
+      <div class="vetos" id="vetos"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <span class="panel-title">Лента событий</span>
+        <div class="tabs">
+          <button class="tab active" data-status="ALL">Все</button>
+          <button class="tab" data-status="SENT">SENT</button>
+          <button class="tab" data-status="REJECTED">REJECTED</button>
+        </div>
+      </div>
+      <div class="feed" id="feed"></div>
+    </section>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>
