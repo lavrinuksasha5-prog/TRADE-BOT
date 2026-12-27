@@ -1,12 +1,20 @@
+import os
 from pathlib import Path
 import sqlite3
+from typing import Dict
+import aiohttp
 from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-DB_PATH = Path("signals.db")
+from journal import SignalJournal
+from risk_layers import RiskEngine
+from scanner_20 import dispatch_best_signal, scan_best_setup
+
+DB_PATH = Path(os.getenv("DB_PATH", "signals.db"))
 WEB_DIR = Path("webapp")
+SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"]
 
 app = FastAPI(title="TRADE-BOT Mini App API")
 app.add_middleware(
@@ -16,11 +24,20 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+journal = SignalJournal(str(DB_PATH))
+risk = RiskEngine()
+prev_oi: Dict[str, float] = {}
+
 
 def _conn() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+@app.get("/api/health")
+def health():
+    return {"ok": True, "db_path": str(DB_PATH), "db_exists": DB_PATH.exists()}
 
 
 @app.get("/api/summary")
@@ -69,6 +86,44 @@ def events(status: str = Query("ALL"), limit: int = Query(30, ge=1, le=100)):
     with _conn() as conn:
         rows = conn.execute(sql, params).fetchall()
     return [dict(r) for r in rows]
+
+
+@app.post("/api/scan")
+async def api_scan(send_tg: bool = True, ignore_cooldown: bool = False):
+    async with aiohttp.ClientSession() as session:
+        best = await scan_best_setup(
+            session=session,
+            symbols=SYMBOLS,
+            journal=journal,
+            risk=risk,
+            prev_oi=prev_oi,
+            ignore_cooldown=ignore_cooldown,
+        )
+        if not best:
+            return {"found": False, "message": "Подходящего сетапа нет (отсеяно вето/порогом)"}
+
+        sent_to_tg = False
+        bot_token = os.getenv("BOT_TOKEN")
+        chat_id = os.getenv("CHAT_ID")
+        if send_tg and bot_token and chat_id:
+            await dispatch_best_signal(session, bot_token, chat_id, best)
+            sent_to_tg = True
+
+        return {
+            "found": True,
+            "sent_to_tg": sent_to_tg,
+            "symbol": best["symbol"],
+            "side": best["side"],
+            "confidence": best["confidence"],
+            "session": best["session"],
+            "entry_type": best["ev"]["entry_type"],
+            "layers_passed": best["ev"]["layers_passed"],
+            "layers_total": best["ev"]["layers_total"],
+            "rr_net": best["ev"]["rr_net"],
+            "sl": best["setup"]["sl"],
+            "tps": best["setup"]["tps"],
+            "explanation": best["explanation"],
+        }
 
 
 if WEB_DIR.exists():
