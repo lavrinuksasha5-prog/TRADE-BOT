@@ -58,8 +58,9 @@ async def _handle_updates(
 async def run_worker() -> None:
     bot_token = os.environ["BOT_TOKEN"]
     chat_id = os.environ["CHAT_ID"]
+    db_path = os.getenv("DB_PATH", "signals.db")
 
-    journal = SignalJournal("signals.db")
+    journal = SignalJournal(db_path)
     risk = RiskEngine()
     prev_oi: Dict[str, float] = {}
     offset = 0
