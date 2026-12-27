@@ -3,6 +3,7 @@ import aiohttp
 
 from smc_engine import MarketSnapshot
 
+Candle = Dict[str, float]
 
 _BYBIT_INTERVAL = {
     "1m": "1",
@@ -33,23 +34,35 @@ _OKX_BAR = {
 }
 
 
+def _to_candles(rows: List[Any], reverse: bool = False) -> List[Candle]:
+    items = list(reversed(rows)) if reverse else list(rows)
+    out: List[Candle] = []
+    for r in items:
+        out.append({
+            "ts": float(r[0]),
+            "open": float(r[1]),
+            "high": float(r[2]),
+            "low": float(r[3]),
+            "close": float(r[4]),
+            "volume": float(r[5]),
+        })
+    return out
+
+
 async def _fetch_bybit_klines(
     session: aiohttp.ClientSession,
     symbol: str,
     interval: str,
     limit: int,
-) -> List[List[Any]]:
+) -> List[Candle]:
     tf = _BYBIT_INTERVAL.get(interval, "60")
     url = "https://api.bybit.com/v5/market/kline"
     params = {"category": "linear", "symbol": symbol, "interval": tf, "limit": min(limit, 200)}
     async with session.get(url, params=params, timeout=12) as resp:
         resp.raise_for_status()
         data = await resp.json()
-    rows = list(reversed((data.get("result") or {}).get("list") or []))
-    return [
-        [int(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5])]
-        for r in rows
-    ]
+    rows = (data.get("result") or {}).get("list") or []
+    return _to_candles(rows, reverse=True)
 
 
 async def _fetch_okx_klines(
@@ -57,7 +70,7 @@ async def _fetch_okx_klines(
     symbol: str,
     interval: str,
     limit: int,
-) -> List[List[Any]]:
+) -> List[Candle]:
     inst_id = symbol.replace("USDT", "-USDT-SWAP") if symbol.endswith("USDT") else symbol
     bar = _OKX_BAR.get(interval, "1H")
     url = "https://www.okx.com/api/v5/market/candles"
@@ -65,11 +78,8 @@ async def _fetch_okx_klines(
     async with session.get(url, params=params, timeout=12) as resp:
         resp.raise_for_status()
         data = await resp.json()
-    rows = list(reversed(data.get("data") or []))
-    return [
-        [int(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5])]
-        for r in rows
-    ]
+    rows = data.get("data") or []
+    return _to_candles(rows, reverse=True)
 
 
 async def fetch_klines(
@@ -77,7 +87,7 @@ async def fetch_klines(
     symbol: str,
     interval: str = "1h",
     limit: int = 35,
-) -> List[List[Any]]:
+) -> List[Candle]:
     errors: List[str] = []
     for fetcher in (_fetch_bybit_klines, _fetch_okx_klines):
         try:
@@ -93,10 +103,7 @@ async def fetch_klines(
         async with session.get(url, params=params, timeout=12) as resp:
             resp.raise_for_status()
             rows = await resp.json()
-        return [
-            [int(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5])]
-            for r in rows
-        ]
+        return _to_candles(rows, reverse=False)
     except Exception as exc:
         errors.append(f"binance: {exc}")
         raise RuntimeError("Не удалось получить свечи: " + " | ".join(errors))
@@ -161,14 +168,14 @@ async def fetch_book_and_derivatives(session: aiohttp.ClientSession, symbol: str
     }
 
 
-def _calc_atr(klines: List[List[Any]], period: int = 14) -> float:
+def _calc_atr(klines: List[Candle], period: int = 14) -> float:
     if len(klines) < 2:
         return 0.0
     trs: List[float] = []
     for i in range(1, len(klines)):
-        high = float(klines[i][2])
-        low = float(klines[i][3])
-        prev_close = float(klines[i - 1][4])
+        high = float(klines[i]["high"])
+        low = float(klines[i]["low"])
+        prev_close = float(klines[i - 1]["close"])
         tr = max(high - low, abs(high - prev_close), abs(low - prev_close))
         trs.append(tr)
     window = trs[-period:] if len(trs) >= period else trs
@@ -178,22 +185,22 @@ def _calc_atr(klines: List[List[Any]], period: int = 14) -> float:
 def build_smc_setup(
     symbol: str,
     tf_base: str,
-    klines_base: List[List[Any]],
-    klines_htf: List[List[Any]],
+    klines_base: List[Candle],
+    klines_htf: List[Candle],
     deriv: Dict[str, Any],
     btc_side: str,
 ) -> Tuple[MarketSnapshot, Dict[str, Any]]:
-    closes = [float(c[4]) for c in klines_base]
-    highs = [float(c[2]) for c in klines_base]
-    lows = [float(c[3]) for c in klines_base]
-    volumes = [float(c[5]) for c in klines_base]
+    closes = [float(c["close"]) for c in klines_base]
+    highs = [float(c["high"]) for c in klines_base]
+    lows = [float(c["low"]) for c in klines_base]
+    volumes = [float(c["volume"]) for c in klines_base]
 
     price = float(deriv.get("price") or (closes[-1] if closes else 0.0))
     atr = _calc_atr(klines_base, 14)
     if atr <= 0 and price > 0:
         atr = price * 0.01
 
-    htf_closes = [float(c[4]) for c in klines_htf]
+    htf_closes = [float(c["close"]) for c in klines_htf]
     htf_up = len(htf_closes) >= 2 and htf_closes[-1] >= htf_closes[0]
     side = "LONG" if htf_up else "SHORT"
 
@@ -205,7 +212,11 @@ def build_smc_setup(
     avg_vol = sum(volumes[-20:-1]) / max(1, len(volumes[-20:-1])) if len(volumes) > 1 else 1.0
     last_vol = volumes[-1] if volumes else avg_vol
     delta_confirm = last_vol >= avg_vol * 1.05
-    absorption = abs(closes[-1] - klines_base[-1][1]) <= atr * 0.45 if klines_base else False
+    absorption = (
+        abs(closes[-1] - float(klines_base[-1]["open"])) <= atr * 0.45
+        if klines_base
+        else False
+    )
 
     if side == "LONG":
         liquidity_sweep = lows[-1] < prev_low if len(lows) >= 2 else False
