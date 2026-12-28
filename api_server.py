@@ -41,6 +41,7 @@ _EVENT_COLUMNS = {
     "status": "TEXT NOT NULL DEFAULT ''",
     "symbol": "TEXT NOT NULL DEFAULT ''",
     "side": "TEXT NOT NULL DEFAULT ''",
+    "entry_type": "TEXT NOT NULL DEFAULT 'LIMIT'",
     "confidence": "REAL NOT NULL DEFAULT 0",
     "rr": "REAL NOT NULL DEFAULT 0",
     "reason_code": "TEXT NOT NULL DEFAULT ''",
@@ -58,6 +59,7 @@ def _ensure_db() -> None:
                 status TEXT NOT NULL DEFAULT '',
                 symbol TEXT NOT NULL DEFAULT '',
                 side TEXT NOT NULL DEFAULT '',
+                entry_type TEXT NOT NULL DEFAULT 'LIMIT',
                 confidence REAL NOT NULL DEFAULT 0,
                 rr REAL NOT NULL DEFAULT 0,
                 reason_code TEXT NOT NULL DEFAULT ''
@@ -71,27 +73,47 @@ def _ensure_db() -> None:
         conn.commit()
 
 
+def _default_for_column(col_name: str, col_type: str, dflt_value: Any, item: Dict[str, Any], now: float) -> Any:
+    if col_name == "ts":
+        return now
+    if col_name == "status":
+        return "SENT" if item.get("approved") else "REJECTED"
+    if col_name == "symbol":
+        return str(item.get("symbol") or "")
+    if col_name == "side":
+        return str(item.get("side") or "")
+    if col_name == "entry_type":
+        return str(item.get("entry_type") or "LIMIT")
+    if col_name in ("confidence", "conf"):
+        return float(item.get("confidence") or 0)
+    if col_name in ("rr", "rr_net"):
+        return float(item.get("rr_net") or 0)
+    if col_name in ("reason_code", "reason"):
+        return str(item.get("reason_code") or "")
+    if dflt_value is not None:
+        return dflt_value
+    t = (col_type or "").upper()
+    if "INT" in t or "REAL" in t or "NUM" in t or "DEC" in t:
+        return 0
+    return ""
+
+
 def _log_top_5(top_5: List[Dict[str, Any]]) -> None:
     _ensure_db()
     now = time.time()
     with sqlite3.connect(DB_PATH) as conn:
+        info = conn.execute("PRAGMA table_info(events)").fetchall()
+        insert_cols = [r[1] for r in info if r[1] != "id"]
+        placeholders = ", ".join("?" for _ in insert_cols)
+        sql = f"INSERT INTO events ({', '.join(insert_cols)}) VALUES ({placeholders})"
+
         for item in top_5:
-            approved = bool(item.get("approved"))
-            conn.execute(
-                """
-                INSERT INTO events (ts, status, symbol, side, confidence, rr, reason_code)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    now,
-                    "SENT" if approved else "REJECTED",
-                    str(item.get("symbol") or ""),
-                    str(item.get("side") or ""),
-                    float(item.get("confidence") or 0),
-                    float(item.get("rr_net") or 0),
-                    str(item.get("reason_code") or ""),
-                ),
-            )
+            values = [
+                _default_for_column(r[1], r[2], r[4], item, now)
+                for r in info
+                if r[1] != "id"
+            ]
+            conn.execute(sql, values)
         conn.commit()
 
 
@@ -99,7 +121,7 @@ async def _run_scan_job(send_tg: bool = True) -> None:
     SCAN_STATE.update({
         "running": True,
         "pct": 5,
-        "message": "Старт сканирования (до 120 пар)...",
+        "message": "Глубокий скан (до 120 пар + макро/новости)...",
         "updated_at": time.time(),
     })
 
@@ -111,7 +133,7 @@ async def _run_scan_job(send_tg: bool = True) -> None:
             tf_base="1h",
             tf_htf="4h",
             progress_cb=on_progress,
-            concurrency=8,
+            concurrency=6,
             market_limit=120,
             allow_candidate_fallback=True,
         )
@@ -159,10 +181,13 @@ async def health():
 async def summary():
     _ensure_db()
     with sqlite3.connect(DB_PATH) as conn:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(events)").fetchall()}
         sent = conn.execute("SELECT COUNT(*) FROM events WHERE status='SENT'").fetchone()[0]
         rejected = conn.execute("SELECT COUNT(*) FROM events WHERE status='REJECTED'").fetchone()[0]
-        avg_conf = conn.execute("SELECT COALESCE(AVG(confidence), 0) FROM events").fetchone()[0]
-        avg_rr = conn.execute("SELECT COALESCE(AVG(rr), 0) FROM events").fetchone()[0]
+        conf_col = "confidence" if "confidence" in cols else ("conf" if "conf" in cols else "0")
+        rr_col = "rr" if "rr" in cols else ("rr_net" if "rr_net" in cols else "0")
+        avg_conf = conn.execute(f"SELECT COALESCE(AVG({conf_col}), 0) FROM events").fetchone()[0]
+        avg_rr = conn.execute(f"SELECT COALESCE(AVG({rr_col}), 0) FROM events").fetchone()[0]
     return {
         "sent": sent,
         "rejected": rejected,
@@ -175,16 +200,23 @@ async def summary():
 async def events(status: str = Query("ALL"), limit: int = Query(30)):
     _ensure_db()
     with sqlite3.connect(DB_PATH) as conn:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(events)").fetchall()}
+        ts_expr = "ts" if "ts" in cols else "0"
+        status_expr = "status" if "status" in cols else "''"
+        symbol_expr = "symbol" if "symbol" in cols else "''"
+        side_expr = "side" if "side" in cols else "''"
+        conf_expr = "confidence" if "confidence" in cols else ("conf" if "conf" in cols else "0")
+        rr_expr = "rr" if "rr" in cols else ("rr_net" if "rr_net" in cols else "0")
+        reason_expr = "reason_code" if "reason_code" in cols else ("reason" if "reason" in cols else "''")
+
+        sql = (
+            f"SELECT id, {ts_expr}, {status_expr}, {symbol_expr}, {side_expr}, "
+            f"{conf_expr}, {rr_expr}, {reason_expr} FROM events "
+        )
         if status == "ALL":
-            rows = conn.execute(
-                "SELECT id, ts, status, symbol, side, confidence, rr, reason_code FROM events ORDER BY id DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
+            rows = conn.execute(sql + "ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
         else:
-            rows = conn.execute(
-                "SELECT id, ts, status, symbol, side, confidence, rr, reason_code FROM events WHERE status=? ORDER BY id DESC LIMIT ?",
-                (status, limit),
-            ).fetchall()
+            rows = conn.execute(sql + "WHERE status=? ORDER BY id DESC LIMIT ?", (status, limit)).fetchall()
     return [
         {
             "id": r[0],
