@@ -15,16 +15,43 @@ DEFAULT_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"]
 
 
 async def scan_best_setup(
+    *args: Any,
     symbols: Optional[List[str]] = None,
     tf_base: str = "1h",
     tf_htf: str = "4h",
     progress_cb: Optional[Callable[[int, str], None]] = None,
+    **kwargs: Any,
 ) -> Optional[Dict[str, Any]]:
+    # Поддержка старых позиционных вызовов (например, из main.py / api_server.py)
+    if args:
+        if isinstance(args[0], (list, tuple)):
+            symbols = list(args[0])
+            if len(args) > 1 and isinstance(args[1], str):
+                tf_base = args[1]
+            if len(args) > 2 and isinstance(args[2], str):
+                tf_htf = args[2]
+            if len(args) > 3 and callable(args[3]):
+                progress_cb = args[3]
+        else:
+            # На случай передачи (db_path, bot_token, chat_id, send_tg, tf_base, tf_htf)
+            if len(args) > 4 and isinstance(args[4], str):
+                tf_base = args[4]
+            if len(args) > 5 and isinstance(args[5], str):
+                tf_htf = args[5]
+
+    tf_base = str(kwargs.get("tf_base") or tf_base)
+    tf_htf = str(kwargs.get("tf_htf") or tf_htf)
+    if callable(kwargs.get("progress_cb")):
+        progress_cb = kwargs["progress_cb"]
+
     pairs = symbols or DEFAULT_SYMBOLS
 
     def report(pct: int, msg: str) -> None:
         if progress_cb:
-            progress_cb(pct, msg)
+            try:
+                progress_cb(pct, msg)
+            except Exception:
+                pass
 
     async with aiohttp.ClientSession() as session:
         report(8, "Запрос контекста BTC (1H)...")
@@ -48,7 +75,7 @@ async def scan_best_setup(
                 kl_htf = await fetch_klines(session, sym, tf_htf, limit=30)
                 deriv = await fetch_book_and_derivatives(session, sym)
 
-                report(base_pct + 5, f"[{idx}/{total}] {sym}: анализ 20 слоёв (SMC / стакан / фандинг)...")
+                report(base_pct + 5, f"[{idx}/{total}] {sym}: анализ 20 слоёв...")
                 snap, meta = build_smc_setup(sym, tf_base, kl_base, kl_htf, deriv=deriv, btc_side=btc_side)
 
                 macro_veto = (False, "MACRO_OK")
@@ -58,13 +85,13 @@ async def scan_best_setup(
 
                 if res.get("ok"):
                     cand = {"snap": snap, "meta": meta, "eval": res}
-                    report(base_pct + 10, f"[{idx}/{total}] {sym}: ✅ сетап найден ({res['confidence']}%)")
+                    report(base_pct + 10, f"[{idx}/{total}] {sym}: найден сетап ({res['confidence']}%)")
                     if best is None or res["confidence"] > best["eval"]["confidence"]:
                         best = cand
                 else:
                     report(
                         base_pct + 10,
-                        f"[{idx}/{total}] {sym}: отсеяно — {res.get('reason_code')} (conf {res.get('confidence')}%)",
+                        f"[{idx}/{total}] {sym}: отсеяно — {res.get('reason_code')} ({res.get('confidence')}%)",
                     )
             except Exception as exc:
                 print(f"[scan {sym}] {exc}")
@@ -73,9 +100,9 @@ async def scan_best_setup(
             await asyncio.sleep(0.15)
 
         if best:
-            report(98, f"Готово: лучший сетап {best['snap'].symbol} ({best['eval']['confidence']}%)")
+            report(98, f"Готово: {best['snap'].symbol} ({best['eval']['confidence']}%)")
         else:
-            report(100, "Готово: подходящих сетапов сейчас нет")
+            report(100, "Готово: подходящих сетапов нет")
         return best
 
 
