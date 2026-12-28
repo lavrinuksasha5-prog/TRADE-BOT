@@ -1,4 +1,4 @@
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import aiohttp
 
 from smc_engine import MarketSnapshot
@@ -187,9 +187,11 @@ def build_smc_setup(
     tf_base: str,
     klines_base: List[Candle],
     klines_htf: List[Candle],
-    deriv: Dict[str, Any],
-    btc_side: str,
+    deriv: Optional[Dict[str, Any]] = None,
+    btc_side: str = "NEUTRAL",
 ) -> Tuple[MarketSnapshot, Dict[str, Any]]:
+    deriv = deriv or {}
+
     closes = [float(c["close"]) for c in klines_base]
     highs = [float(c["high"]) for c in klines_base]
     lows = [float(c["low"]) for c in klines_base]
