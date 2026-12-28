@@ -7,119 +7,135 @@
     } catch (_) {}
   }
 
+  let currentStatus = "ALL";
   let scanInFlight = false;
+  let pollTimer = null;
 
-  function ensureStatusBox() {
-    let box = document.getElementById("scanStatusBox");
-    if (box) return box;
+  const $ = (id) => document.getElementById(id);
 
-    box = document.createElement("div");
-    box.id = "scanStatusBox";
-    box.style.cssText =
-      "margin:10px 0;padding:10px 12px;border-radius:10px;background:#161b2b;color:#dce3ff;font-size:13px;line-height:1.4;border:1px solid #2b3554;word-break:break-word;";
-    box.textContent = "Готов к сканированию";
-
-    const anchor = document.querySelector("header, .header, .top-bar, .hero") || document.body.firstElementChild;
-    if (anchor && anchor.parentNode) {
-      anchor.insertAdjacentElement("afterend", box);
-    } else {
-      document.body.appendChild(box);
-    }
-    return box;
-  }
-
-  function setStat(label, value) {
-    const target = label.toUpperCase();
-    for (const el of document.querySelectorAll("*")) {
-      if (el.children.length === 0 && (el.textContent || "").trim().toUpperCase() === target) {
-        const next = el.nextElementSibling;
-        if (next) {
-          next.textContent = String(value);
-          return;
-        }
-      }
+  function setStatus(text) {
+    const box = $("scanStatusBox");
+    if (box) {
+      box.textContent = String(text || "");
     }
   }
 
-  async function refreshDashboard(quiet = false) {
-    const box = ensureStatusBox();
+  function renderSummary(data) {
+    if (!data || typeof data !== "object") return;
+    if ($("stat-sent")) $("stat-sent").textContent = String(data.sent ?? 0);
+    if ($("stat-rejected")) $("stat-rejected").textContent = String(data.rejected ?? 0);
+    if ($("stat-conf")) $("stat-conf").textContent = `${data.avg_confidence ?? 0}%`;
+    if ($("stat-rr")) $("stat-rr").textContent = `1:${data.avg_rr ?? 0}`;
+  }
+
+  function renderTop5(items) {
+    const root = $("top5-list");
+    if (!root) return;
+    if (!Array.isArray(items) || items.length === 0) {
+      root.textContent = "Пока пусто — нажми «Сканировать рынок».";
+      return;
+    }
+    root.innerHTML = items
+      .slice(0, 5)
+      .map((c, idx) => {
+        const rank = c.rank ?? idx + 1;
+        const badge = c.approved ? "SENT" : (c.reason_code || "CANDIDATE");
+        return `
+          <div class="top5-item">
+            <div><strong>#${rank} ${c.symbol || ""}</strong> · ${c.side || ""}</div>
+            <div>${Number(c.confidence || 0).toFixed(1)}% · R:R 1:${c.rr_net ?? 0} · <span>${badge}</span></div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  function renderEvents(rows) {
+    const root = $("events-list");
+    if (!root) return;
+    if (!Array.isArray(rows) || rows.length === 0) {
+      root.textContent = "Событий пока нет.";
+      return;
+    }
+    root.innerHTML = rows
+      .map((r) => {
+        const dt = r.ts ? new Date(Number(r.ts) * 1000).toLocaleTimeString() : "";
+        return `
+          <div class="event-row">
+            <div><strong>${r.symbol || ""}</strong> ${r.side || ""} · <span class="tag">${r.status || ""}</span></div>
+            <div class="event-meta">${Number(r.confidence || 0).toFixed(1)}% · R:R ${r.rr ?? 0} · ${r.reason_code || ""} · ${dt}</div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  async function refreshAll(quiet = false) {
     try {
       const ts = Date.now();
-      const [sumRes, evRes] = await Promise.all([
+      const [sumRes, evRes, stRes] = await Promise.all([
         fetch(`/api/summary?_=${ts}`, { cache: "no-store" }),
-        fetch(`/api/events?status=ALL&limit=30&_=${ts}`, { cache: "no-store" }),
+        fetch(`/api/events?status=${encodeURIComponent(currentStatus)}&limit=30&_=${ts}`, { cache: "no-store" }),
+        fetch(`/api/scan/status?_=${ts}`, { cache: "no-store" }),
       ]);
-      if (sumRes.ok) {
-        const sum = await sumRes.json();
-        if (typeof window.renderSummary === "function") {
-          window.renderSummary(sum);
-        } else {
-          if (sum.sent !== undefined) setStat("ОТПРАВЛЕНО", sum.sent);
-          if (sum.rejected !== undefined) setStat("ОТСЕЯНО ВЕТО", sum.rejected);
-          if (sum.avg_confidence !== undefined) setStat("СР. УВЕРЕННОСТЬ", `${sum.avg_confidence}%`);
-          if (sum.avg_rr !== undefined) setStat("СР. R:R (TP2)", `1:${sum.avg_rr}`);
+
+      if (sumRes.ok) renderSummary(await sumRes.json());
+      if (evRes.ok) renderEvents(await evRes.json());
+      if (stRes.ok) {
+        const st = await stRes.json();
+        if (Array.isArray(st.top_5) && st.top_5.length) renderTop5(st.top_5);
+        if (st.running) {
+          scanInFlight = true;
+          setStatus(`${st.pct ?? 0}% · ${st.message || "Сканирование..."}`);
+          ensurePolling();
+        } else if (!quiet && st.message) {
+          setStatus(st.message);
         }
-      }
-      if (evRes.ok) {
-        const ev = await evRes.json();
-        if (typeof window.renderEvents === "function") {
-          window.renderEvents(ev);
-        }
-      }
-      if (!quiet && !scanInFlight) {
-        box.textContent = "Данные обновлены";
       }
     } catch (err) {
-      if (!quiet) {
-        box.textContent = `Ошибка обновления: ${err && err.message ? err.message : err}`;
-      }
+      if (!quiet) setStatus(`Ошибка обновления: ${err && err.message ? err.message : err}`);
     }
   }
 
-  async function pollStatus(box) {
-    const deadline = Date.now() + 10 * 60 * 1000;
-    while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 1500));
+  function stopPolling() {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function ensurePolling() {
+    if (pollTimer) return;
+    pollTimer = setInterval(async () => {
       try {
         const res = await fetch(`/api/scan/status?_=${Date.now()}`, { cache: "no-store" });
-        if (!res.ok) return null;
+        if (!res.ok) return;
         const st = await res.json();
-        const pct = typeof st.pct === "number" ? `${st.pct}% · ` : "";
-        box.textContent = `${pct}${st.message || "Сканирую..."}`;
-        if (!st.running) return st;
-      } catch (_) {
-        return null;
-      }
-    }
-    return null;
+        setStatus(`${st.pct ?? 0}% · ${st.message || "Сканирую..."}`);
+        if (Array.isArray(st.top_5) && st.top_5.length) renderTop5(st.top_5);
+        if (!st.running) {
+          stopPolling();
+          scanInFlight = false;
+          const btn = $("btn-scan");
+          if (btn) btn.disabled = false;
+          await refreshAll(true);
+        }
+      } catch (_) {}
+    }, 1500);
   }
 
-  async function startScan() {
-    if (scanInFlight) return;
+  async function triggerScan() {
+    if (scanInFlight) {
+      ensurePolling();
+      return;
+    }
     scanInFlight = true;
-    const box = ensureStatusBox();
-
-    const stages = [
-      [10, "Запуск фонового сканера (до 120 пар)..."],
-      [25, "Сбор ликвидных и волатильных фьючерсов..."],
-      [50, "Анализ свечей, стакана и фандинга..."],
-      [78, "Макро, новости и 20-слойный скоринг..."],
-    ];
-    let i = 0;
-    box.textContent = "5% · Отправляю запрос /api/scan...";
-    const timer = setInterval(() => {
-      if (i < stages.length) {
-        const [pct, text] = stages[i++];
-        box.textContent = `${pct}% · ${text}`;
-      }
-    }, 1000);
+    const btn = $("btn-scan");
+    if (btn) btn.disabled = true;
+    setStatus("5% · Запускаю фоновый скан...");
 
     try {
-      let res = await fetch("/api/scan?send_tg=true", { method: "POST", cache: "no-store" });
-      if (res.status === 404 || res.status === 405) {
-        res = await fetch("/scan?send_tg=true", { method: "POST", cache: "no-store" });
-      }
-
+      const res = await fetch("/api/scan?send_tg=true", { method: "POST", cache: "no-store" });
       const raw = await res.text();
       let data = {};
       try {
@@ -128,60 +144,46 @@
         data = { detail: raw.slice(0, 200) };
       }
 
-      if (res.status === 202 || data.started || data.running) {
-        const finalState = await pollStatus(box);
-        clearInterval(timer);
-        if (finalState) {
-          const top = Array.isArray(finalState.top_5) && finalState.top_5[0]
-            ? ` · Лидер: ${finalState.top_5[0].symbol} (${finalState.top_5[0].confidence}%)`
-            : "";
-          box.textContent = `100% · ${finalState.message || "Готово"}${top}`;
-        }
-      } else {
-        clearInterval(timer);
-        if (!res.ok) {
-          box.textContent = `API ${res.status}: ${data.detail || data.message || "ошибка скана"}`;
-        } else {
-          const top = Array.isArray(data.top_5) && data.top_5[0]
-            ? `Лидер: ${data.top_5[0].symbol} (${data.top_5[0].confidence}%)`
-            : (data.symbol ? `Лидер: ${data.symbol} (${data.confidence || 0}%)` : (data.message || "Готово"));
-          box.textContent = `100% · ${top}`;
-        }
+      if (!res.ok && res.status !== 202) {
+        setStatus(`API ${res.status}: ${data.detail || data.message || "ошибка запуска"}`);
+        scanInFlight = false;
+        if (btn) btn.disabled = false;
+        return;
       }
+
+      setStatus(`${data.pct ?? 10}% · ${data.message || "Скан в фоне..."}`);
+      ensurePolling();
     } catch (err) {
-      clearInterval(timer);
-      box.textContent = `Ошибка сети: ${err && err.message ? err.message : err}`;
-    } finally {
+      setStatus(`Ошибка сети: ${err && err.message ? err.message : err}`);
       scanInFlight = false;
-      await refreshDashboard(true);
+      if (btn) btn.disabled = false;
     }
   }
 
-  document.addEventListener("click", (e) => {
-    const btn = e.target && e.target.closest ? e.target.closest("button, [role='button'], a") : null;
-    if (!btn) return;
-    const txt = (btn.textContent || "").toLowerCase();
-    if (txt.includes("сканир")) {
-      e.preventDefault();
-      startScan();
-    } else if (txt.includes("обнов")) {
-      e.preventDefault();
-      refreshDashboard(false);
-    }
-  }, true);
+  function bindEvents() {
+    const scanBtn = $("btn-scan");
+    const refreshBtn = $("btn-refresh");
+    if (scanBtn) scanBtn.addEventListener("click", (e) => { e.preventDefault(); triggerScan(); });
+    if (refreshBtn) refreshBtn.addEventListener("click", (e) => { e.preventDefault(); refreshAll(false); });
+
+    document.querySelectorAll(".filter-btn").forEach((b) => {
+      b.addEventListener("click", () => {
+        document.querySelectorAll(".filter-btn").forEach((x) => x.classList.remove("active"));
+        b.classList.add("active");
+        currentStatus = b.dataset.status || "ALL";
+        refreshAll(true);
+      });
+    });
+  }
 
   window.addEventListener("error", (e) => {
-    const box = ensureStatusBox();
-    box.textContent = `JS error: ${e.message || "unknown"}`;
+    setStatus(`JS error: ${e.message || "unknown"}`);
   });
 
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", () => {
-      ensureStatusBox();
-      refreshDashboard(true);
-    });
+    document.addEventListener("DOMContentLoaded", () => { bindEvents(); refreshAll(true); });
   } else {
-    ensureStatusBox();
-    refreshDashboard(true);
+    bindEvents();
+    refreshAll(true);
   }
 })();
