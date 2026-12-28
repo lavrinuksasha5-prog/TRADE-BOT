@@ -29,6 +29,16 @@ SCAN_STATE: Dict[str, Any] = {
     "updated_at": 0,
 }
 
+_EVENT_COLUMNS = {
+    "ts": "REAL NOT NULL DEFAULT 0",
+    "status": "TEXT NOT NULL DEFAULT ''",
+    "symbol": "TEXT NOT NULL DEFAULT ''",
+    "side": "TEXT NOT NULL DEFAULT ''",
+    "confidence": "REAL NOT NULL DEFAULT 0",
+    "rr": "REAL NOT NULL DEFAULT 0",
+    "reason_code": "TEXT NOT NULL DEFAULT ''",
+}
+
 
 def _ensure_db() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -37,16 +47,22 @@ def _ensure_db() -> None:
             """
             CREATE TABLE IF NOT EXISTS events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts REAL NOT NULL,
-                status TEXT NOT NULL,
-                symbol TEXT NOT NULL,
-                side TEXT NOT NULL,
+                ts REAL NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT '',
+                symbol TEXT NOT NULL DEFAULT '',
+                side TEXT NOT NULL DEFAULT '',
                 confidence REAL NOT NULL DEFAULT 0,
                 rr REAL NOT NULL DEFAULT 0,
                 reason_code TEXT NOT NULL DEFAULT ''
             )
             """
         )
+        existing = {
+            row[1] for row in conn.execute("PRAGMA table_info(events)").fetchall()
+        }
+        for col, ddl in _EVENT_COLUMNS.items():
+            if col not in existing:
+                conn.execute(f"ALTER TABLE events ADD COLUMN {col} {ddl}")
         conn.commit()
 
 
