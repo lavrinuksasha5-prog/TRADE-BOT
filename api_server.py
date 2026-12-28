@@ -1,135 +1,48 @@
-import os
-from pathlib import Path
-import sqlite3
-from typing import Dict
-import aiohttp
-from fastapi import FastAPI, Query
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
+import asyncio
+import time
+from fastapi import BackgroundTasks
 
-from journal import SignalJournal
-from risk_layers import RiskEngine
-from scanner_20 import dispatch_best_signal, scan_best_setup
+SCAN_STATE = {
+    "running": False,
+    "pct": 0,
+    "message": "Ожидание запуска",
+    "top_5": [],
+    "updated_at": 0,
+}
 
-DB_PATH = Path(os.getenv("DB_PATH", "signals.db"))
-WEB_DIR = Path("webapp")
-SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"]
-
-app = FastAPI(title="TRADE-BOT Mini App API")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-journal = SignalJournal(str(DB_PATH))
-risk = RiskEngine()
-prev_oi: Dict[str, float] = {}
-
-
-def _conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
-@app.get("/api/health")
-def health():
-    return {"ok": True, "db_path": str(DB_PATH), "db_exists": DB_PATH.exists()}
-
-
-@app.get("/api/summary")
-def summary():
-    if not DB_PATH.exists():
-        return {"sent": 0, "rejected": 0, "avg_confidence": 0, "avg_rr": 0, "veto_breakdown": []}
-    with _conn() as conn:
-        sent = conn.execute("SELECT COUNT(*) FROM events WHERE status='SENT'").fetchone()[0]
-        rejected = conn.execute("SELECT COUNT(*) FROM events WHERE status='REJECTED'").fetchone()[0]
-        avg_conf = conn.execute(
-            "SELECT COALESCE(AVG(confidence), 0) FROM events WHERE status='SENT'"
-        ).fetchone()[0]
-        avg_rr = conn.execute(
-            "SELECT COALESCE(AVG(rr_net), 0) FROM events WHERE status='SENT'"
-        ).fetchone()[0]
-        vetos = conn.execute(
-            """
-            SELECT reason_code, COUNT(*) as cnt
-            FROM events
-            WHERE status='REJECTED'
-            GROUP BY reason_code
-            ORDER BY cnt DESC
-            LIMIT 6
-            """
-        ).fetchall()
-    return {
-        "sent": sent,
-        "rejected": rejected,
-        "avg_confidence": round(float(avg_conf), 1),
-        "avg_rr": round(float(avg_rr), 2),
-        "veto_breakdown": [{"reason": r["reason_code"], "count": r["cnt"]} for r in vetos],
-    }
-
-
-@app.get("/api/events")
-def events(status: str = Query("ALL"), limit: int = Query(30, ge=1, le=100)):
-    if not DB_PATH.exists():
-        return []
-    sql = "SELECT id, ts, symbol, side, status, confidence, reason_code, entry_type, rr_net FROM events"
-    params = []
-    if status in ("SENT", "REJECTED"):
-        sql += " WHERE status = ?"
-        params.append(status)
-    sql += " ORDER BY id DESC LIMIT ?"
-    params.append(limit)
-    with _conn() as conn:
-        rows = conn.execute(sql, params).fetchall()
-    return [dict(r) for r in rows]
-
-
-@app.post("/api/scan")
-async def api_scan(send_tg: bool = True, ignore_cooldown: bool = False):
-    async with aiohttp.ClientSession() as session:
+async def _run_scan_job(send_tg: bool = True):
+    SCAN_STATE.update({"running": True, "pct": 5, "message": "Старт сканирования...", "updated_at": time.time()})
+    def on_progress(pct: int, msg: str):
+        SCAN_STATE.update({"pct": pct, "message": msg, "updated_at": time.time()})
+    try:
         best = await scan_best_setup(
-            session=session,
-            symbols=SYMBOLS,
-            journal=journal,
-            risk=risk,
-            prev_oi=prev_oi,
-            ignore_cooldown=ignore_cooldown,
+            tf_base="1h",
+            tf_htf="4h",
+            progress_cb=on_progress,
+            concurrency=6,
+            market_limit=120,
+            allow_candidate_fallback=True,
         )
-        if not best:
-            return {"found": False, "message": "Подходящего сетапа нет (отсеяно вето/порогом)"}
+        top_5 = (best or {}).get("top_5") or []
+        if send_tg and best and BOT_TOKEN and CHAT_ID:
+            await dispatch_best_signal(BOT_TOKEN, CHAT_ID, best)
+        SCAN_STATE.update({
+            "running": False,
+            "pct": 100,
+            "top_5": top_5,
+            "message": f"Лидер: {top_5[0]['symbol']} ({top_5[0]['confidence']}%)" if top_5 else "Сетапов нет",
+            "updated_at": time.time(),
+        })
+    except Exception as exc:
+        SCAN_STATE.update({"running": False, "pct": 100, "message": f"Ошибка: {exc}", "updated_at": time.time()})
 
-        sent_to_tg = False
-        bot_token = os.getenv("BOT_TOKEN")
-        chat_id = os.getenv("CHAT_ID")
-        if send_tg and bot_token and chat_id:
-            await dispatch_best_signal(session, bot_token, chat_id, best)
-            sent_to_tg = True
+@app.post("/api/scan", status_code=202)
+async def api_scan_async(background_tasks: BackgroundTasks, send_tg: bool = True):
+    if SCAN_STATE["running"]:
+        return {"started": False, "running": True, **SCAN_STATE}
+    background_tasks.add_task(_run_scan_job, send_tg)
+    return {"started": True, "running": True, **SCAN_STATE}
 
-        return {
-            "found": True,
-            "sent_to_tg": sent_to_tg,
-            "symbol": best["symbol"],
-            "side": best["side"],
-            "confidence": best["confidence"],
-            "session": best["session"],
-            "entry_type": best["ev"]["entry_type"],
-            "layers_passed": best["ev"]["layers_passed"],
-            "layers_total": best["ev"]["layers_total"],
-            "rr_net": best["ev"]["rr_net"],
-            "sl": best["setup"]["sl"],
-            "tps": best["setup"]["tps"],
-            "explanation": best["explanation"],
-        }
-
-
-if WEB_DIR.exists():
-    app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
-
-
-@app.get("/")
-def index():
-    return FileResponse(WEB_DIR / "index.html")
+@app.get("/api/scan/status")
+async def api_scan_status():
+    return SCAN_STATE
