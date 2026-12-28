@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from fastapi import BackgroundTasks, FastAPI, Query
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -17,6 +18,12 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 CHAT_ID = os.getenv("CHAT_ID", "") or os.getenv("TELEGRAM_CHAT_ID", "")
 
 app = FastAPI(title="TRADE-BOT Radar API")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 if WEBAPP_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(WEBAPP_DIR)), name="static")
@@ -57,9 +64,7 @@ def _ensure_db() -> None:
             )
             """
         )
-        existing = {
-            row[1] for row in conn.execute("PRAGMA table_info(events)").fetchall()
-        }
+        existing = {row[1] for row in conn.execute("PRAGMA table_info(events)").fetchall()}
         for col, ddl in _EVENT_COLUMNS.items():
             if col not in existing:
                 conn.execute(f"ALTER TABLE events ADD COLUMN {col} {ddl}")
@@ -106,7 +111,7 @@ async def _run_scan_job(send_tg: bool = True) -> None:
             tf_base="1h",
             tf_htf="4h",
             progress_cb=on_progress,
-            concurrency=6,
+            concurrency=8,
             market_limit=120,
             allow_candidate_fallback=True,
         )
